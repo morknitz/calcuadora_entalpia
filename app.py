@@ -296,7 +296,7 @@ def main():
         st.session_state.eq1_input = EJEMPLO_EQ1
         st.session_state.eq2_input = EJEMPLO_EQ2
 
-    if st.button("Cargar ejemplo de libreta (-870 kJ)"):
+    if st.button("Cargar ejemplo"):
         st.session_state.obj_input = EJEMPLO_OBJ
         st.session_state.eq1_input = EJEMPLO_EQ1
         st.session_state.eq2_input = EJEMPLO_EQ2
