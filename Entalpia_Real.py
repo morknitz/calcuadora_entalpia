@@ -1,571 +1,344 @@
-"""
-RESOLVEDOR DE ENTALPÍA (LEY DE HESS)
-
-Reglas de escritura:
-    flecha      >          suma   +          entalpía   ;  valor en kJ
-    - Primero va la ecuación a resolver (SIN entalpía).
-    - Después, las ecuaciones conocidas, cada una con su ΔH en kJ (ej: H + Cl2 > HCl2 ; -340).
-    - Mayúsculas o minúsculas: da igual (hcl3, HCL3, HCl3).
-    - Subíndices con números normales: Cl2, H2O, Ca(OH)2.
-    - No hace falta balancear: el programa balancea solo.
-    - Opcional: estado físico, ej. H2O(l), CO2(g). 
-    Escribe salir para terminar.
-"""
-
 import re
 import sys
 from dataclasses import dataclass
 from fractions import Fraction
-from functools import lru_cache, reduce
-from math import gcd, lcm
 
-import periodictable as pt
-import sympy as sp
-
-ELEMENTOS = {el.symbol for el in pt.elements if el.number > 0}
-POR_MINUS = {s.lower(): s for s in ELEMENTOS}
-# Elementos "habituales": desempatar cuando todo está en minúscula o mayúscula
-# (ej. 'co' -> C + O, 'cu' -> Cu).
-COMUNES = set("H He Li B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Ti Cr Mn Fe Ni "
-              "Cu Zn Br Ag I Ba Au Hg Pb".split())
+SUB = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
+DESUB = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
 
 
-# ----------------------------------------------------------------------------
-# Formato de salida
-# ----------------------------------------------------------------------------
-_SUB = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
-_DESUB = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
+def formato_formula(formula: str) -> str:
+    return re.sub(r"(?<=[A-Za-z\)])\d+", lambda m: m.group().translate(SUB), formula)
 
 
-def bonito(especie):
-    """HCl3 -> HCl₃"""
-    return re.sub(r"(?<=[A-Za-z\)])\d+", lambda m: m.group().translate(_SUB), especie)
+def fmt_num(x: Fraction) -> str:
+    return str(x.numerator) if x.denominator == 1 else f"{x.numerator}/{x.denominator}"
 
 
-def fmt_coef(c: Fraction):
-    return str(c.numerator) if c.denominator == 1 else f"{c.numerator}/{c.denominator}"
+def fmt_lado(lado: dict[str, Fraction]) -> str:
+    partes = []
+    for esp, coef in lado.items():
+        if coef == 0:
+            continue
+        f_esp = formato_formula(esp)
+        partes.append(f_esp if coef == 1 else f"{fmt_num(coef)} {f_esp}")
+    return " + ".join(partes) if partes else "0"
 
 
-def fmt_num(valor: Fraction):
-    if valor.denominator == 1:
-        return f"{valor.numerator}"
-    return f"{valor.numerator}/{valor.denominator} ({float(valor):.10g})"
-
-
-def fmt_dh(valor: Fraction):
-    return f"{fmt_num(valor)} kJ"
-
-
-def _term(esp, c: Fraction):
-    return bonito(esp) if c == 1 else f"{fmt_coef(c)} {bonito(esp)}"
-
-
-def fmt_lado(lado):
-    return " + ".join(_term(e, c) for e, c in lado.items()) or "∅"
-
-
-def tachar(texto):
-    return "".join(ch + "\u0336" for ch in texto)
-
-
-def ancho(texto):
-    return len(texto.replace("\u0336", ""))
-
-
-# ----------------------------------------------------------------------------
-# Química: leer fórmulas (mayúsculas/minúsculas) y contar átomos
-# ----------------------------------------------------------------------------
-_ESTADO = re.compile(r"\((s|l|g|aq)\)$", re.I)
-ATOMOS = {}  # especie -> {'H': 1, 'Cl': 3}
-
-
-@lru_cache(maxsize=None)
-def _segmentaciones(s):
-    """Todas las formas de partir 's' (minúsculas) en símbolos de elementos."""
-    if not s:
-        return [[]]
-    res = []
-    for n in (1, 2):
-        if len(s) >= n and s[:n] in POR_MINUS:
-            for resto in _segmentaciones(s[n:]):
-                res.append([POR_MINUS[s[:n]]] + resto)
-    return res
-
-
-def _puntaje(seg):
-    # Menos elementos raros primero; a igualdad, menos símbolos (Pb mejor que P+B).
-    return (sum(1 for e in seg if e not in COMUNES), len(seg))
-
-
-def parse_especie(crudo):
-    """'hcl3' -> ('HCl3', [avisos]). Registra los átomos en ATOMOS."""
-    avisos = []
-    texto: str = crudo.replace(" ", "")
-    estado = ""
-    m = _ESTADO.search(texto)
-    if m:
-        estado = f"({m.group(1).lower()})"
-        texto = texto[:m.start()]
-    if not texto:
-        raise ValueError(f"'{crudo}' no es una fórmula.")
-
-    trozos = re.findall(r"[A-Za-z]+|\d+|[()\[\]]", texto)
-    if "".join(trozos) != texto:
-        raise ValueError(f"No entiendo la fórmula '{crudo}'.")
-
-    letras = "".join(t for t in trozos if t.isalpha())
-    mixto = any(c.isupper() for c in letras) and any(c.islower() for c in letras)
-
-    canon = ""
-    alternativas = []
-    for t in trozos:
-        if t.isalpha():
-            seg = None
-            if mixto:  # Respeta mayúsculas/minúsculas explícitas: Co = cobalto, CO = C + O.
-                toks = re.findall(r"[A-Z][a-z]?", t)
-                if "".join(toks) == t and all(x in ELEMENTOS for x in toks):
-                    seg = toks
-            if seg is None:
-                opciones = sorted(_segmentaciones(t.lower()), key=_puntaje)
-                if not opciones:
-                    raise ValueError(f"'{t}' (en '{crudo}') no corresponde a elementos químicos.")
-                seg = opciones[0]
-                alternativas += ["".join(o) for o in opciones[1:]]
-            canon += "".join(seg)
-        else:
-            canon += {"[": "(", "]": ")"}.get(t, t)
-
-    try:
-        formula = pt.formula(canon)
-        atomos = {el.symbol: int(n) for el, n in formula.atoms.items()}
-    except Exception:
-        raise ValueError(f"La fórmula '{crudo}' no es válida.")
-
-    if alternativas and texto != canon:
-        avisos.append(f"'{texto}' se leyó como {bonito(canon)} "
-                      f"(otra lectura posible: {bonito(alternativas[0])}; "
-                      f"si querías esa, escribe los símbolos con su mayúscula).")
-    clave = canon + estado
-    ATOMOS[clave] = atomos
-    return clave, avisos
-
-
-def parse_lado(texto):
-    lado, avisos = {}, []
-    for termino in re.split(r"\s*\+\s*", texto.strip()):
-        m = re.match(r"^(\d+(?:[./]\d+)?)?\s*(\S.*)$", termino.strip())
-        if not m:
-            raise ValueError(f"No entiendo el término '{termino}'.")
-        coef = Fraction(m.group(1)) if m.group(1) else Fraction(1)
-        clave, av = parse_especie(m.group(2))
-        avisos += av
-        lado[clave] = lado.get(clave, Fraction(0)) + coef
-    return lado, avisos
-
-
-def _atomos_lado(lado):
-    total = {}
-    for esp, c in lado.items():
-        for el, n in ATOMOS[esp].items():
-            total[el] = total.get(el, Fraction(0)) + n * c
-    return total
-
-
-# ----------------------------------------------------------------------------
-# Matemáticas: balanceo de ecuaciones
-# ----------------------------------------------------------------------------
-def balancear(izq, der):
-    """Devuelve (izq, der) balanceadas con los enteros más pequeños."""
-    if set(izq) & set(der):
-        raise ValueError("Una misma sustancia aparece en ambos lados; escribe la ecuación neta.")
-    especies = list(izq) + list(der)
-    elems = sorted({e for k in especies for e in ATOMOS[k]})
-
-    ai, ad = _atomos_lado(izq), _atomos_lado(der)
-    solo = [e for e in elems if (e in ai) != (e in ad)]
-    if solo:
-        raise ValueError(f"No se puede balancear: el elemento {', '.join(solo)} "
-                         f"aparece solo en un lado de la ecuación.")
-
-    M = sp.Matrix([[(1 if k in izq else -1) * ATOMOS[k].get(e, 0) for k in especies]
-                   for e in elems])
-    ns = M.nullspace()
-    if not ns:
-        raise ValueError("No se pudo balancear esa ecuación (revisa las fórmulas).")
-    if len(ns) > 1:
-        raise ValueError("Esa ecuación se puede balancear de varias formas; "
-                         "escríbela ya con sus coeficientes.")
-    v = ns[0]
-    v = v * lcm(*[int(x.q) for x in v])
-    g = reduce(gcd, [abs(int(x)) for x in v])
-    v = [int(x) // g for x in v]
-    if all(x < 0 for x in v):
-        v = [-x for x in v]
-    if any(x <= 0 for x in v):
-        raise ValueError("No se pudo balancear con coeficientes positivos (revisa las fórmulas).")
-    n = len(izq)
-    return ({k: Fraction(x) for k, x in zip(list(izq), v[:n])},
-            {k: Fraction(x) for k, x in zip(list(der), v[n:])})
-
-
-# ----------------------------------------------------------------------------
-# Reacciones
-# ----------------------------------------------------------------------------
 @dataclass
 class Reaccion:
     reactivos: dict[str, Fraction]
     productos: dict[str, Fraction]
-    dH: Fraction | None = None
-    original: tuple[dict[str, Fraction], dict[str, Fraction]] | None = None
+    dh: Fraction | None = None
 
-    def neto(self):
-        v = {}
-        for e, c in self.productos.items():
-            v[e] = v.get(e, Fraction(0)) + c
-        for e, c in self.reactivos.items():
-            v[e] = v.get(e, Fraction(0)) - c
-        return v
-
-    def escalada(self, f: Fraction):
-        """Multiplica por f. Si f < 0 se voltea y ΔH cambia de signo."""
-        r, p = (self.reactivos, self.productos) if f >= 0 else (self.productos, self.reactivos)
-        nuevo_dh = None if self.dH is None else self.dH * f
+    def escalar(self, factor: Fraction) -> "Reaccion":
+        if factor < 0:
+            r, p = self.productos, self.reactivos
+        else:
+            r, p = self.reactivos, self.productos
+        mag = abs(factor)
+        nuevo_dh = None if self.dh is None else self.dh * factor
         return Reaccion(
-            {e: c * abs(f) for e, c in r.items()},
-            {e: c * abs(f) for e, c in p.items()},
+            {e: c * mag for e, c in r.items() if c * mag != 0},
+            {e: c * mag for e, c in p.items() if c * mag != 0},
             nuevo_dh,
         )
 
-    def texto(self):
-        return f"{fmt_lado(self.reactivos)} → {fmt_lado(self.productos)}"
+    def texto(self, con_dh: bool = False) -> str:
+        base = f"{fmt_lado(self.reactivos)} → {fmt_lado(self.productos)}"
+        if con_dh and self.dh is not None:
+            return f"{base} : ΔH = {fmt_num(self.dh)} [kJ]"
+        return base
 
 
-def _normalizar(texto):
-    return texto.translate(_DESUB).replace("−", "-").replace("–", "-").strip()
+def parse_lado(texto: str) -> dict[str, Fraction]:
+    lado: dict[str, Fraction] = {}
+    for trozo in re.split(r"\s*\+\s*", texto.strip()):
+        if not trozo:
+            continue
+        m = re.match(r"^(\d+(?:[./]\d+)?)?\s*([A-Za-z][A-Za-z0-9()]*)$", trozo.strip())
+        if not m:
+            raise ValueError(f"Termino no valido: '{trozo}'")
+        coef = Fraction(m.group(1)) if m.group(1) else Fraction(1)
+        esp = m.group(2)
+        lado[esp] = lado.get(esp, Fraction(0)) + coef
+    if not lado:
+        raise ValueError("Faltan sustancias en un lado de la ecuación")
+    return lado
 
 
-def parse_reaccion(linea, con_dH):
-    """Lee una línea del usuario. Devuelve (Reaccion, avisos)."""
-    linea = _normalizar(linea)
-    partes = linea.split(";", 1)
-    dH: Fraction | None = None
-    if len(partes) == 2:
-        valor = re.sub(r"^(?:Δ|d)?h\s*=?\s*", "", partes[1].strip(), flags=re.I)
-        valor = re.sub(r"\s*kj(?:/mol)?\s*$", "", valor, flags=re.I).replace(",", ".")
+def parse_reaccion(linea: str, pedir_dh: bool = False) -> Reaccion:
+    limpia = linea.translate(DESUB).replace("−", "-").replace("–", "-").strip()
+    if limpia.lower() in ("salir", "exit"):
+        sys.exit(0)
+
+    dh: Fraction | None = None
+    if ";" in limpia:
+        eq_str, dh_str = limpia.split(";", 1)
+        dh_limpio = re.sub(r"^(?:Δ|d)?h\s*=?\s*", "", dh_str.strip(), flags=re.I)
+        dh_limpio = re.sub(r"\s*\[?kj(?:/mol)?\]?\s*$", "", dh_limpio, flags=re.I).replace(",", ".")
         try:
-            dH = Fraction(valor)
+            dh = Fraction(dh_limpio)
         except (ValueError, ZeroDivisionError):
-            raise ValueError(f"No entiendo la entalpía '{partes[1].strip()}'. "
-                             f"Escribe solo el número después de ';'  (ej: ; -340)")
-    if con_dH and dH is None:
-        raise ValueError("Falta la entalpía. Escríbela después de ';'  (ej:  H + Cl2 > HCl2 ; -340)")
+            raise ValueError(f"ΔH no valida en '{dh_str.strip()}'.")
+    else:
+        eq_str = limpia
 
-    lados = re.split(r"\s*(?:->|=>|→|>|=)\s*", partes[0])
-    if len(lados) != 2 or not lados[0].strip() or not lados[1].strip():
-        raise ValueError("Escribe la ecuación con una flecha '>' y algo a cada lado.")
+    if pedir_dh and dh is None:
+        raise ValueError("Escribe la entalpia despues de ';', por ejemplo: H + Cl2 > HCl2 ; -340")
 
-    izq, av1 = parse_lado(lados[0])
-    der, av2 = parse_lado(lados[1])
-    avisos = av1 + av2
+    lados = re.split(r"\s*(?:->|=>|→|>|=)\s*", eq_str.strip())
+    if len(lados) != 2:
+        raise ValueError("Separa reactivos y productos con '>' o '->'")
 
-    if _atomos_lado(izq) == _atomos_lado(der):
-        return Reaccion(izq, der, dH), avisos
-    nizq, nder = balancear(izq, der)
-    return Reaccion(nizq, nder, dH, original=(izq, der)), avisos
-
-
-# ----------------------------------------------------------------------------
-# Matemáticas: ley de Hess
-# ----------------------------------------------------------------------------
-def resolver(objetivo, datos):
-    especies = []
-    for r in [objetivo] + datos:
-        for e in r.neto():
-            if e not in especies:
-                especies.append(e)
-
-    def rat(x: Fraction):
-        return sp.Rational(x.numerator, x.denominator)
-
-    A = sp.Matrix([[rat(r.neto().get(e, Fraction(0))) for r in datos] for e in especies])
-    b = sp.Matrix([rat(objetivo.neto().get(e, Fraction(0))) for e in especies])
-    try:
-        sol, libres = A.gauss_jordan_solve(b)
-    except ValueError:
-        raise ValueError("Con esas ecuaciones NO se puede llegar a la ecuación a resolver "
-                         "(falta alguna ecuación o alguna sustancia no coincide).")
-    hay_libres = len(libres) > 0
-    if hay_libres:
-        sol = sol.subs({p: 0 for p in libres})
-    coefs = [Fraction(int(x.p), int(x.q)) for x in sol]
-    dH_total = sum(
-        (c * (r.dH if r.dH is not None else Fraction(0)) for c, r in zip(coefs, datos)),
-        Fraction(0),
+    return Reaccion(
+        reactivos=parse_lado(lados[0]),
+        productos=parse_lado(lados[1]),
+        dh=dh,
     )
-    return coefs, dH_total, hay_libres
 
 
-# ----------------------------------------------------------------------------
-# Resultado y explicación
-# ----------------------------------------------------------------------------
-def barra(titulo):
-    print("\n" + "═" * 72)
-    print(f" {titulo}")
-    print("═" * 72)
-
-
-def mostrar_resultado(objetivo, dH_total):
-    barra("RESULTADO")
-    print(f"  {objetivo.texto()}")
-    print(f"  ΔH = {fmt_dh(dH_total)}")
-    if dH_total < 0:
-        print("  → Reacción EXOTÉRMICA (libera energía).")
-    elif dH_total > 0:
-        print("  → Reacción ENDOTÉRMICA (absorbe energía).")
-    else:
-        print("  → ΔH = 0: no hay intercambio neto de calor.")
-
-
-def lado_visual(lado, canc):
-    partes = []
-    for esp, c in lado.items():
-        a = canc.get(esp, Fraction(0))
-        if a == 0:
-            partes.append(_term(esp, c))
-        elif a >= c:
-            partes.append(tachar(_term(esp, c)))
-        else:
-            partes.append(tachar(_term(esp, a)) + " + " + _term(esp, c - a))
-    return " + ".join(partes)
-
-
-def explicar(objetivo, datos, coefs, dH_total, hay_libres):
-    barra("EXPLICACIÓN PASO A PASO")
-
-    print("\nPaso 1. Escribir la ecuación a resolver y lo que sabemos")
-    print(f"  Ecuación a resolver:   {objetivo.texto()}")
-    print("  (se busca su ΔH, que se obtiene combinando las ecuaciones que se saben)")
-    print("  Sabiendo:")
-    for i, r in enumerate(datos, 1):
-        dh_dato = r.dH if r.dH is not None else Fraction(0)
-        print(f"     ({i})  {r.texto():<32} ΔH = {fmt_dh(dh_dato)}")
-    print("  Se usa la ley de Hess: la entalpía no depende del camino, así que se")
-    print("  combinan las ecuaciones conocidas hasta obtener la que queremos.")
-
-    print("\nPaso 2. Balancear las ecuaciones")
-    hubo = False
-    todas = [("ecuación a resolver", objetivo)] + [(f"({i})", r) for i, r in enumerate(datos, 1)]
-    for nombre, r in todas:
-        if r.original:
-            hubo = True
-            print(f"  • {nombre}: {fmt_lado(r.original[0])} → {fmt_lado(r.original[1])}"
-                  f"   (no estaba balanceada)")
-            print(f"      balanceada: {r.texto()}")
-    if hubo:
-        print("  Se balanceó con los números enteros más pequeños (sistema de ecuaciones")
-        print("  resuelto con fracciones exactas). El ΔH que escribiste se aplica a la ecuación balanceada.")
-    else:
-        print("  ✔ Todas las ecuaciones ya estaban balanceadas.")
-
-    print("\nPaso 3. Decidir qué hacer con cada ecuación")
-    print("  Se plantea un sistema: ¿cuántas veces uso cada ecuación para que todo")
-    print("  sume la ecuación a resolver? (resuelto con fracciones exactas)")
-    for i, c in enumerate(coefs, 1):
-        m = abs(c)
-        if c == 0:
-            print(f"  • ({i}) no se necesita.")
-        elif c == 1:
-            print(f"  • ({i}) se deja igual.")
-        elif c > 0:
-            print(f"  • ({i}) se multiplica por {fmt_coef(c)}  (coeficientes y ΔH).")
-        else:
-            extra = "" if m == 1 else f" y se multiplica por {fmt_coef(m)}"
-            print(f"  • ({i}) se VOLTEA{extra}: se invierte de izquierda a derecha para")
-            print(f"        acomodar las sustancias en el lado que toca. Al voltear,")
-            print(f"        cambia el signo de ΔH.")
-    if hay_libres:
-        print("  Aviso: los datos permiten varias combinaciones; se eligió la más simple.")
-
-    usadas = [(c, r) for c, r in zip(coefs, datos) if c != 0]
-    esc = [r.escalada(c) for c, r in usadas]
-
-    print("\nPaso 4. Ecuaciones ya modificadas")
-    for (c, r), e in zip(usadas, esc):
-        dh_orig = r.dH if r.dH is not None else Fraction(0)
-        dh_esc = e.dH if e.dH is not None else Fraction(0)
-        nota = "" if c == 1 else f"   ({fmt_num(dh_orig)} × {fmt_coef(c)})"
-        print(f"     {e.texto():<32} ΔH = {fmt_dh(dh_esc)}{nota}")
-
-    izq, der = {}, {}
-    for e in esc:
-        for k, c in e.reactivos.items():
-            izq[k] = izq.get(k, Fraction(0)) + c
-        for k, c in e.productos.items():
-            der[k] = der.get(k, Fraction(0)) + c
-    cancelado = {k: min(izq[k], der[k]) for k in izq if k in der}
-    rest_i, rest_d = dict(cancelado), dict(cancelado)
-    canc = []
-    for e in esc:
-        cr, cp = {}, {}
-        for k, c in e.reactivos.items():
-            a = min(c, rest_i.get(k, Fraction(0)))
-            if a:
-                cr[k] = a
-                rest_i[k] -= a
-        for k, c in e.productos.items():
-            a = min(c, rest_d.get(k, Fraction(0)))
-            if a:
-                cp[k] = a
-                rest_d[k] -= a
-        canc.append((cr, cp))
-
-    filas = [
-        (
-            lado_visual(e.reactivos, cr),
-            lado_visual(e.productos, cp),
-            fmt_dh(e.dH if e.dH is not None else Fraction(0)),
-        )
-        for e, (cr, cp) in zip(esc, canc)
+def ajustar_como_libreta(objetivo: Reaccion, eq1: Reaccion, eq2: Reaccion):
+    # 1. Buscar especie intermedia que aparezca en eq1 y eq2 pero no en el objetivo
+    intermedios = [
+        esp
+        for esp in set(eq1.reactivos) | set(eq1.productos)
+        if (esp in eq2.reactivos or esp in eq2.productos)
+        and esp not in objetivo.reactivos
+        and esp not in objetivo.productos
     ]
-    col_ecuacion = max(ancho(f"{a} → {b}") for a, b, _ in filas) + 3
 
-    print("\nPaso 5. Sumar las ecuaciones y eliminar lo que se repite")
-    for k, (a, b, dh) in enumerate(filas):
-        txt = f"{a} → {b}"
-        pad = " " * max(1, col_ecuacion - ancho(txt))
-        print(f"   {'+' if k else ' '}  {txt}{pad}ΔH = {dh}")
+    # Si no hay intermedio exclusivo, usar la primera especie en común entre eq1 y eq2
+    if not intermedios:
+        intermedios = [
+            esp for esp in set(eq1.reactivos) | set(eq1.productos) if esp in eq2.reactivos or esp in eq2.productos
+        ]
 
-    izq_f = {k: c - cancelado.get(k, Fraction(0)) for k, c in izq.items() if c - cancelado.get(k, Fraction(0)) != 0}
-    der_f = {k: c - cancelado.get(k, Fraction(0)) for k, c in der.items() if c - cancelado.get(k, Fraction(0)) != 0}
-    final = Reaccion(izq_f, der_f, dH_total)
-    final_txt = final.texto()
-    final_pad = " " * max(1, col_ecuacion - ancho(final_txt))
-    print("      " + "─" * (col_ecuacion + 28))
-    print(f"      {final_txt}{final_pad}ΔH = {fmt_dh(dH_total)}")
+    f1 = Fraction(1)
+    f2 = Fraction(1)
 
-    if any(c > 0 for c in cancelado.values()):
-        for k, c in cancelado.items():
-            if c > 0:
-                total_i = izq.get(k, Fraction(0))
-                total_d = der.get(k, Fraction(0))
-                if total_i != total_d:
-                    quedan = abs(total_i - total_d)
-                    print(f"  • Se cancelan {fmt_coef(c)} de {bonito(k)} (de {fmt_coef(max(total_i, total_d))} se eliminan {fmt_coef(c)} y quedan {fmt_coef(quedan)}).")
-                else:
-                    print(f"  • Se elimina {_term(k, c)}: aparece igual en ambos lados (es un intermedio).")
-    else:
-        print("  • No había nada que eliminar.")
-    ok = ({k: v for k, v in final.neto().items() if v != 0} ==
-          {k: v for k, v in objetivo.neto().items() if v != 0})
-    print(f"  • Comparada con la ecuación a resolver: {'coincide' if ok else ' NO coincide'}.")
+    if intermedios:
+        inter = intermedios[0]
+        # Determinar signo/cantidad de inter en eq1 y eq2
+        c1_prod = eq1.productos.get(inter, Fraction(0))
+        c1_reac = eq1.reactivos.get(inter, Fraction(0))
+        c2_prod = eq2.productos.get(inter, Fraction(0))
+        c2_reac = eq2.reactivos.get(inter, Fraction(0))
 
-    print("\nPaso 6. Sumar las entalpías")
-    suma = " + ".join(f"({fmt_num(e.dH if e.dH is not None else Fraction(0))})" for e in esc)
-    print(f"      ΔH = {suma} = {fmt_dh(dH_total)}")
-    print(f"\n  ✔ Respuesta:  {objetivo.texto()}    ΔH = {fmt_dh(dH_total)}")
-
-
-# ----------------------------------------------------------------------------
-# Entrada del usuario
-# ----------------------------------------------------------------------------
-EJEMPLO_OBJETIVO = "2H + 3Cl2 > 2HCl3"
-EJEMPLO_DATOS = ["H + Cl2 > HCl2 ; -340", "2HCl3 > HCl2 + Cl2 ; 190"]
-
-
-def pedir(prompt):
-    try:
-        t = input(prompt).strip()
-    except EOFError:
-        sys.exit(0)
-    if t.lower() in ("salir", "exit"):
-        sys.exit(0)
-    return t
-
-
-def si(t):
-    return t.lower() in ("s", "si", "sí", "y", "yes")
-
-
-def leer(prompt, con_dH):
-    """Pide una línea hasta que sea válida."""
-    while True:
-        t = pedir(prompt)
-        if not t and not con_dH:
-            print("  Escribe la ecuación.")
-            continue
-        try:
-            r, avisos = parse_reaccion(t, con_dH)
-        except ValueError as e:
-            print(f"  ✘ {e}")
-            continue
-        if not con_dH and r.dH is not None:
-            print("     Esta ecuación no necesita ΔH: es justo lo que se va a calcular.")
-            r.dH = None
-        print(f"    entendido: {r.texto()}")
-        for a in avisos:
-            print(f"    ⚠ {a}")
-        return r
-
-
-def leer_ejercicio():
-    print(__doc__)
-    objetivo = leer("Ecuación a resolver: ", False)
-    print("\nSabiendo (ecuaciones conocidas con su ΔH en kJ, una por línea)")
-    datos = []
-    while True:
-        t = pedir(f"  Sabiendo {len(datos) + 1}: ")
-        if not t:
-            if datos:
+        # Si el objetivo pide una especie exclusiva de eq1 o eq2, fijamos primero ese factor
+        fijado = False
+        for esp, meta in objetivo.reactivos.items():
+            if esp in eq1.reactivos and esp not in eq2.reactivos and esp not in eq2.productos:
+                f1 = meta / eq1.reactivos[esp]
+                fijado = True
                 break
-            print("  Necesitas al menos una.")
-            continue
-        try:
-            r, avisos = parse_reaccion(t, True)
-        except ValueError as e:
-            print(f"  ✘ {e}")
-            continue
-        dh_mostrado = r.dH if r.dH is not None else Fraction(0)
-        print(f"    entendido: {r.texto()}   ΔH = {fmt_dh(dh_mostrado)}")
-        for a in avisos:
-            print(f"    ⚠ {a}")
-        datos.append(r)
-    return objetivo, datos
+            if esp in eq1.productos and esp not in eq2.reactivos and esp not in eq2.productos:
+                f1 = -(meta / eq1.productos[esp])
+                fijado = True
+                break
+            if esp in eq2.reactivos and esp not in eq1.reactivos and esp not in eq1.productos:
+                f2 = meta / eq2.reactivos[esp]
+                fijado = True
+                break
+            if esp in eq2.productos and esp not in eq1.reactivos and esp not in eq1.productos:
+                f2 = -(meta / eq2.productos[esp])
+                fijado = True
+                break
+
+        if not fijado:
+            for esp, meta in objetivo.productos.items():
+                if esp in eq1.productos and esp not in eq2.reactivos and esp not in eq2.productos:
+                    f1 = meta / eq1.productos[esp]
+                    fijado = True
+                    break
+                if esp in eq1.reactivos and esp not in eq2.reactivos and esp not in eq2.productos:
+                    f1 = -(meta / eq1.reactivos[esp])
+                    fijado = True
+                    break
+                if esp in eq2.productos and esp not in eq1.reactivos and esp not in eq1.productos:
+                    f2 = meta / eq2.productos[esp]
+                    fijado = True
+                    break
+                if esp in eq2.reactivos and esp not in eq1.reactivos and esp not in eq1.productos:
+                    f2 = -(meta / eq2.reactivos[esp])
+                    fijado = True
+                    break
+
+        r1_tmp = eq1.escalar(f1)
+        r2_tmp = eq2.escalar(f2)
+
+        # Ajustar f2 para cancelar el intermedio producido/consumido por r1_tmp
+        neto1 = r1_tmp.productos.get(inter, Fraction(0)) - r1_tmp.reactivos.get(inter, Fraction(0))
+        if neto1 != 0:
+            # En r2_tmp, si neto1 > 0 (inter está en productos de r1), queremos inter en reactivos de r2
+            if neto1 > 0:
+                if eq2.reactivos.get(inter, Fraction(0)) != 0:
+                    f2 = neto1 / eq2.reactivos[inter]
+                elif eq2.productos.get(inter, Fraction(0)) != 0:
+                    f2 = -(neto1 / eq2.productos[inter])
+            else:
+                # neto1 < 0 (inter está en reactivos de r1), queremos inter en productos de r2
+                necesario = abs(neto1)
+                if eq2.productos.get(inter, Fraction(0)) != 0:
+                    f2 = necesario / eq2.productos[inter]
+                elif eq2.reactivos.get(inter, Fraction(0)) != 0:
+                    f2 = -(necesario / eq2.reactivos[inter])
+
+    r1 = eq1.escalar(f1)
+    r2 = eq2.escalar(f2)
+
+    # Sumar reactivos y productos, y cancelar especies iguales en ambos lados
+    tot_r: dict[str, Fraction] = {}
+    tot_p: dict[str, Fraction] = {}
+    for r in (r1, r2):
+        for e, c in r.reactivos.items():
+            tot_r[e] = tot_r.get(e, Fraction(0)) + c
+        for e, c in r.productos.items():
+            tot_p[e] = tot_p.get(e, Fraction(0)) + c
+
+    neto_r: dict[str, Fraction] = {}
+    neto_p: dict[str, Fraction] = {}
+    for e in set(tot_r) | set(tot_p):
+        diff = tot_p.get(e, Fraction(0)) - tot_r.get(e, Fraction(0))
+        if diff > 0:
+            neto_p[e] = diff
+        elif diff < 0:
+            neto_r[e] = abs(diff)
+
+    dh_total = (r1.dh or Fraction(0)) + (r2.dh or Fraction(0))
+    return f1, f2, r1, r2, neto_r, neto_p, dh_total
 
 
-def ejecutar(objetivo, datos, ver_pasos=True):
-    try:
-        coefs, dH, libres = resolver(objetivo, datos)
-    except ValueError as e:
-        print(f"\n✘ {e}")
-        return
-    mostrar_resultado(objetivo, dH)
-    if ver_pasos:
-        explicar(objetivo, datos, coefs, dH, libres)
+def mostrar_todo(objetivo, eq1, eq2, f1, f2, r1, r2, neto_r, neto_p, dh_total):
+    print("\n" + "-" * 65)
+    print("RESOLVEDOR DE ENTALPIA(LEY DE HESS)")
+    print("-" * 65)
+
+    print("\nPaso 1. Ecuación objetivo y ecuaciones conocidas:")
+    print(f"  - Ecuacion a obtener (objetivo): {objetivo.texto()}")
+    print(f"  - Ecuacion conocida (1):         {eq1.texto(con_dh=True)}")
+    print(f"  - Ecuacion conocida (2):         {eq2.texto(con_dh=True)}")
+
+    print("\nPaso 2. Ajuste de cada ecuacion (multiplicar o voltear):")
+    for idx, (f, orig, aj) in enumerate([(f1, eq1, r1), (f2, eq2, r2)], 1):
+        dh_orig = orig.dh if orig.dh is not None else Fraction(0)
+        dh_aj = aj.dh if aj.dh is not None else Fraction(0)
+        if f < 0:
+            print(
+                f"  - Ecuacion ({idx}): se VOLTEA de izquierda a derecha y se multiplica por {fmt_num(abs(f))}. "
+                f"Al voltearla, cambia el signo de ΔH: ({fmt_num(dh_orig)}) × ({fmt_num(f)}) = {fmt_num(dh_aj)} [kJ]."
+            )
+            print(f"    Queda: {aj.texto(con_dh=True)}")
+        elif f != 1:
+            print(
+                f"  - Ecuacion ({idx}): se MULTIPLICA por {fmt_num(f)} (coeficientes y ΔH): "
+                f"({fmt_num(dh_orig)}) × {fmt_num(f)} = {fmt_num(dh_aj)} [kJ]."
+            )
+            print(f"    Queda: {aj.texto(con_dh=True)}")
+        else:
+            print(f"  - Ecuacion ({idx}): se DEJA IGUAL (factor = 1), ΔH se mantiene en {fmt_num(dh_aj)} [kJ].")
+            print(f"    Queda: {aj.texto(con_dh=True)}")
+
+    tot_r: dict[str, Fraction] = {}
+    tot_p: dict[str, Fraction] = {}
+    for r in (r1, r2):
+        for e, c in r.reactivos.items():
+            tot_r[e] = tot_r.get(e, Fraction(0)) + c
+        for e, c in r.productos.items():
+            tot_p[e] = tot_p.get(e, Fraction(0)) + c
+
+    print("\nPaso 3. Suma de reactivos y productos antes de cancelar:")
+    print(f"  - Reactivos sumados: {fmt_lado(tot_r)}")
+    print(f"  - Productos sumados: {fmt_lado(tot_p)}")
+    print(f"  + {r1.texto(con_dh=True)}")
+    print(f"  + {r2.texto(con_dh=True)}")
+
+    print("\nPaso 4. Cancelacion de sustancias repetidas en ambos lados:")
+    cancelaciones = []
+    for e in sorted(set(tot_r) | set(tot_p)):
+        cr = tot_r.get(e, Fraction(0))
+        cp = tot_p.get(e, Fraction(0))
+        canc = min(cr, cp)
+        if canc > 0:
+            f_esp = formato_formula(e)
+            if cr == cp:
+                cancelaciones.append(
+                    f"  - {fmt_num(canc)} {f_esp} aparece igual en reactivos y productos y se elimina por completo."
+                )
+            else:
+                lado_mayor = "reactivos" if cr > cp else "productos"
+                restante = abs(cr - cp)
+                cancelaciones.append(
+                    f"  - De {f_esp} se cancelan {fmt_num(canc)} entre ambos lados; "
+                    f"quedan {fmt_num(restante)} {f_esp} en {lado_mayor}."
+                )
+    if cancelaciones:
+        for linea in cancelaciones:
+            print(linea)
+    else:
+        print("  - No hay sustancias repetidas en ambos lados para cancelar.")
+
+    dh1 = r1.dh if r1.dh is not None else Fraction(0)
+    dh2 = r2.dh if r2.dh is not None else Fraction(0)
+    print("\nPaso 5. Cálculo de la entalpía total y comparación con el objetivo:")
+    print(f"  - ΔH total = ({fmt_num(dh1)}) + ({fmt_num(dh2)}) = {fmt_num(dh_total)} [kJ]")
+    print(f"  - Ecuacion resultante: {fmt_lado(neto_r)} → {fmt_lado(neto_p)} : ΔH = {fmt_num(dh_total)} [kJ]")
+
+    if neto_r == objetivo.reactivos and neto_p == objetivo.productos:
+        print("  - Coincide exactamente con la ecuacion objetivo")
+    else:
+        print("  - Nota: la ecuación resultante difiere de la ecuacion objetivo escrita:")
+        print(f"      Resultante: {fmt_lado(neto_r)} → {fmt_lado(neto_p)}")
+        print(f"      Objetivo:   {objetivo.texto()}")
+
+
+def pedir_dos_conocidas() -> list[Reaccion]:
+    conocidas: list[Reaccion] = []
+    for i in (1, 2):
+        while True:
+            try:
+                linea = input(f"Ecuacion conocida {i} (con ; ΔH): ")
+                conocidas.append(parse_reaccion(linea, pedir_dh=True))
+                break
+            except ValueError as err:
+                print(f"Error: {err}")
+    return conocidas
 
 
 def main():
-    primera = True
-    while True:
-        if primera:
-            print("\nEJEMPLO")
-            print(f"   Ecuación:  {EJEMPLO_OBJETIVO}")
-            print("   Sabiendo:")
-            for d in EJEMPLO_DATOS:
-                print(f"      {d}        (ΔH en kJ)")
-            if si(pedir("\n¿Usar este ejemplo? (s/n): ")):
-                objetivo = parse_reaccion(EJEMPLO_OBJETIVO, False)[0]
-                datos = [parse_reaccion(d, True)[0] for d in EJEMPLO_DATOS]
-            else:
-                objetivo, datos = leer_ejercicio()
-            primera = False
-        else:
-            objetivo, datos = leer_ejercicio()
-        ver_pasos = si(pedir("¿Mostrar explicación paso a paso? (s/n): "))
-        ejecutar(objetivo, datos, ver_pasos=ver_pasos)
-        if not si(pedir("\n¿Resolver otro ejercicio? (s/n): ")):
-            break
-    print("Programa terminado")
+    # Ejemplo ajustado tal como se calcula en la libreta (-870 kJ)
+    ej_obj = parse_reaccion("2H + 3Cl2 > 2HCl3", pedir_dh=False)
+    ej_con = [
+        parse_reaccion("H + Cl2 > HCl2 ; -340", pedir_dh=True),
+        parse_reaccion("2HCl3 > 2HCl2 + Cl2 ; 190", pedir_dh=True),
+    ]
 
+    while True:
+        print("\n=== RESOLVEDOR DE ENTALPIA (LEY DE HESS) ===")
+        print(f"Ejemplo objetivo: {ej_obj.texto()}")
+        for e in ej_con:
+            print(f"  Sabiendo: {e.texto(con_dh=True)}")
+
+        if input("\nUsar este ejemplo? (s/n): ").strip().lower() in ("s", "si", "sí"):
+            objetivo, conocidas = ej_obj, ej_con
+        else:
+            while True:
+                try:
+                    objetivo = parse_reaccion(input("Ecuacion a resolver (sin ΔH): "), pedir_dh=False)
+                    objetivo.dh = None
+                    break
+                except ValueError as err:
+                    print(f"Error: {err}")
+            conocidas = pedir_dos_conocidas()
+
+        f1, f2, r1, r2, neto_r, neto_p, dh_total = ajustar_como_libreta(
+            objetivo, conocidas[0], conocidas[1]
+        )
+        mostrar_todo(objetivo, conocidas[0], conocidas[1], f1, f2, r1, r2, neto_r, neto_p, dh_total)
+
+        if input("\n¿Resolver otro ejercicio? (s/n): ").strip().lower() not in ("s", "si", "sí"):
+            print("Programa finalizado")
+            break
 
 if __name__ == "__main__":
     main()

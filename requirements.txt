@@ -1,3 +1,1 @@
-streamlit
-sympy
-periodictable
+streamlit>=1.35.0
